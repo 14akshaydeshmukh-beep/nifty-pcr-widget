@@ -7,6 +7,7 @@ import threading
 from collections import deque
 
 pcr_history = deque(maxlen=60)
+last_alert_zone = None
 
 latest_data = {
     "status": "Loading...",
@@ -33,6 +34,24 @@ HEADERS = {
     "Referer": "https://www.nseindia.com/option-chain"
 }
 
+def send_telegram_alert(message):
+    token = os.environ.get("TELEGRAM_TOKEN")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        print("Telegram alert skipped: TELEGRAM_TOKEN or TELEGRAM_CHAT_ID not set.")
+        return
+    try:
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        resp = requests.post(
+            url,
+            json={"chat_id": chat_id, "text": message},
+            timeout=10
+        )
+        if resp.status_code != 200:
+            print(f"Telegram API error {resp.status_code}: {resp.text}")
+    except Exception as e:
+        print("Telegram alert error:", e)
+
 def calculate_max_pain(strikes_oi):
     strikes = sorted(strikes_oi.keys())
     if not strikes:
@@ -52,7 +71,7 @@ def calculate_max_pain(strikes_oi):
     return max_pain_strike
 
 def fetch_nse_pcr():
-    global latest_data
+    global latest_data, last_alert_zone
     session = requests.Session()
     session.headers.update(HEADERS)
 
@@ -123,12 +142,16 @@ def fetch_nse_pcr():
 
             if oi_pcr >= 1.25:
                 sentiment = "STRONG BULLISH (Put Writing)"
+                zone = "STRONG_BULLISH"
             elif oi_pcr >= 1.0:
                 sentiment = "MILD BULLISH (Support Active)"
+                zone = "BULLISH"
             elif oi_pcr >= 0.75:
                 sentiment = "SIDEWAYS / NEUTRAL"
+                zone = "NEUTRAL"
             else:
                 sentiment = "BEARISH (Call Resistance)"
+                zone = "BEARISH"
 
             latest_data = {
                 "status": "LIVE",
@@ -148,6 +171,23 @@ def fetch_nse_pcr():
                 "history": list(pcr_history)
             }
             print(f"[{latest_data['updated']}] Nifty: {spot} | PCR: {oi_pcr} | MP: {max_pain}")
+
+            if last_alert_zone is None:
+                send_telegram_alert(
+                    f"Nifty 50 PCR App Updated & Live\n"
+                    f"PCR: {oi_pcr} ({sentiment})\n"
+                    f"Spot: {spot} | Max Pain: {max_pain}\n"
+                    f"Updated: {latest_data['updated']}"
+                )
+            elif zone != last_alert_zone:
+                send_telegram_alert(
+                    f"PCR Zone Shift Alert!\n"
+                    f"New Zone: {sentiment}\n"
+                    f"PCR: {oi_pcr}\n"
+                    f"Spot: {spot} | Max Pain: {max_pain}\n"
+                    f"Time: {latest_data['updated']}"
+                )
+            last_alert_zone = zone
 
         except Exception as e:
             latest_data["status"] = "RETRYING..."
@@ -179,6 +219,7 @@ class WidgetHandler(SimpleHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8765))
+    send_telegram_alert("Nifty 50 PCR Server restarted on Render. Fetching live data...")
     threading.Thread(target=fetch_nse_pcr, daemon=True).start()
     print(f"Nifty 50 PCR running on port {port}")
     HTTPServer(("0.0.0.0", port), WidgetHandler).serve_forever()
